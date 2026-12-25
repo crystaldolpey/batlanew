@@ -1,0 +1,22 @@
+# Normalize text files to LF so diffs stay clean on Windows and macOS
+* text=auto eol=lf
+
+# Godot text-based scene and resource files: diff and merge as text
+*.tscn text eol=lf
+*.tres text eol=lf
+*.godot text eol=lf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.sln text eol=lf
+*.md text eol=lf
+
+# Binary assets: never normalize
+*.png binary
+*.jpg binary
+*.glb binary
+*.gltf binary
+*.ogg binary
+*.wav binary
+*.mp3 binary
+*.ttf binary
+*.otf binary

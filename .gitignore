@@ -1,0 +1,16 @@
+# Godot 4 import cache and editor data (regenerated automatically)
+.godot/
+.mono/
+
+# .NET build output
+bin/
+obj/
+
+# Exports and local builds
+export/
+builds/
+
+# OS and editor junk
+.DS_Store
+Thumbs.db
+*.swp
