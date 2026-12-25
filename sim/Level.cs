@@ -78,71 +78,88 @@ public sealed class Level
     }
 
     /// <summary>
-    /// Pushes a circle (horizontal plane only) out of any wall cells it overlaps.
-    /// Returns the corrected position. Y is left unchanged.
+    /// Pushes a circle (horizontal plane only) out of any wall cells it overlaps
+    /// and removes the part of <paramref name="velocity"/> that points into them.
+    /// The deepest overlap is resolved first, so a flat wall made of several
+    /// cells behaves as one surface. Y is left unchanged.
     /// </summary>
-    public Vector3 PushOutOfWalls(Vector3 position, float radius)
+    public Vector3 PushOutOfWalls(Vector3 position, float radius, ref Vector3 velocity)
     {
-        float cs = Config.CellSize;
-
-        // Several passes handle corners where two walls push in different directions.
-        for (int pass = 0; pass < 4; pass++)
+        for (int i = 0; i < 8; i++)
         {
-            bool moved = false;
-            int cx = (int)MathF.Floor(position.X / cs);
-            int cz = (int)MathF.Floor(position.Z / cs);
-
-            for (int z = cz - 1; z <= cz + 1; z++)
-            {
-                for (int x = cx - 1; x <= cx + 1; x++)
-                {
-                    if (!IsWall(x, z))
-                        continue;
-
-                    float minX = x * cs, maxX = minX + cs;
-                    float minZ = z * cs, maxZ = minZ + cs;
-
-                    // Closest point on the wall square to the circle center.
-                    float closestX = MathF.Min(MathF.Max(position.X, minX), maxX);
-                    float closestZ = MathF.Min(MathF.Max(position.Z, minZ), maxZ);
-                    float dx = position.X - closestX;
-                    float dz = position.Z - closestZ;
-                    float distSq = dx * dx + dz * dz;
-
-                    if (distSq >= radius * radius)
-                        continue;
-
-                    if (distSq > 1e-12f)
-                    {
-                        float dist = MathF.Sqrt(distSq);
-                        float push = radius - dist;
-                        position.X += dx / dist * push;
-                        position.Z += dz / dist * push;
-                    }
-                    else
-                    {
-                        // Center is inside the wall square: leave through the nearest face.
-                        float toLeft = position.X - minX;
-                        float toRight = maxX - position.X;
-                        float toBottom = position.Z - minZ;
-                        float toTop = maxZ - position.Z;
-                        float best = MathF.Min(MathF.Min(toLeft, toRight), MathF.Min(toBottom, toTop));
-
-                        if (best == toLeft) position.X = minX - radius;
-                        else if (best == toRight) position.X = maxX + radius;
-                        else if (best == toBottom) position.Z = minZ - radius;
-                        else position.Z = maxZ + radius;
-                    }
-
-                    moved = true;
-                }
-            }
-
-            if (!moved)
+            if (!TryDeepestContact(position, radius, out var normal, out float depth))
                 break;
+
+            position.X += normal.X * depth;
+            position.Z += normal.Y * depth;
+
+            float into = velocity.X * normal.X + velocity.Z * normal.Y;
+            if (into < 0f)
+            {
+                velocity.X -= normal.X * into;
+                velocity.Z -= normal.Y * into;
+            }
         }
 
         return position;
+    }
+
+    private bool TryDeepestContact(Vector3 position, float radius, out Vector2 normal, out float depth)
+    {
+        const float Tolerance = 1e-5f;
+        float cs = Config.CellSize;
+        int cx = (int)MathF.Floor(position.X / cs);
+        int cz = (int)MathF.Floor(position.Z / cs);
+        normal = default;
+        depth = Tolerance;
+        bool found = false;
+
+        for (int z = cz - 1; z <= cz + 1; z++)
+        {
+            for (int x = cx - 1; x <= cx + 1; x++)
+            {
+                if (!IsWall(x, z))
+                    continue;
+
+                float minX = x * cs, maxX = minX + cs;
+                float minZ = z * cs, maxZ = minZ + cs;
+                float dx = position.X - Math.Clamp(position.X, minX, maxX);
+                float dz = position.Z - Math.Clamp(position.Z, minZ, maxZ);
+                float distSq = dx * dx + dz * dz;
+                if (distSq >= radius * radius)
+                    continue;
+
+                Vector2 n;
+                float d;
+                if (distSq > 1e-12f)
+                {
+                    float dist = MathF.Sqrt(distSq);
+                    n = new Vector2(dx / dist, dz / dist);
+                    d = radius - dist;
+                }
+                else
+                {
+                    // Center is inside the wall square: leave through the nearest face.
+                    float toLeft = position.X - minX, toRight = maxX - position.X;
+                    float toBottom = position.Z - minZ, toTop = maxZ - position.Z;
+                    float best = MathF.Min(MathF.Min(toLeft, toRight), MathF.Min(toBottom, toTop));
+                    if (best == toLeft) n = new Vector2(-1f, 0f);
+                    else if (best == toRight) n = new Vector2(1f, 0f);
+                    else if (best == toBottom) n = new Vector2(0f, -1f);
+                    else n = new Vector2(0f, 1f);
+                    d = best + radius;
+                }
+
+                if (d > depth)
+                {
+                    normal = n;
+                    depth = d;
+                    found = true;
+                }
+            }
+        }
+
+        return found;
     }
 
     private static Vector3 CellCenter(int x, int z) =>

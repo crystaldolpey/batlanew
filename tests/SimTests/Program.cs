@@ -43,9 +43,34 @@ void Simulate(World w, PlayerInput input, float seconds)
     for (int i = 0; i < ticks; i++) w.Tick(input);
 }
 
-// A position is legal if pushing it out of walls changes nothing.
-bool Legal(Level level, Vector3 p) =>
-    Vector3.Distance(level.PushOutOfWalls(p, Config.PlayerRadius), p) < 1e-3f;
+// Independent circle-versus-cell check. It must not call the collision code under test.
+bool Legal(Level level, Vector3 p)
+{
+    float cs = Config.CellSize;
+    for (int z = -1; z <= level.Height; z++)
+        for (int x = -1; x <= level.Width; x++)
+        {
+            if (!level.IsWall(x, z)) continue;
+            float dx = p.X - Math.Clamp(p.X, x * cs, (x + 1) * cs);
+            float dz = p.Z - Math.Clamp(p.Z, z * cs, (z + 1) * cs);
+            if (MathF.Sqrt(dx * dx + dz * dz) < Config.PlayerRadius - 1e-3f) return false;
+        }
+    return true;
+}
+
+// Large open hall with the spawn in the middle, so speed tests never touch a wall.
+Level Hall()
+{
+    var rows = Enumerable.Range(0, 41)
+        .Select(z => Enumerable.Range(0, 41)
+            .Select(x => x == 0 || z == 0 || x == 40 || z == 40 ? '#' : x == 20 && z == 20 ? 'P' : '.')
+            .ToArray())
+        .Select(chars => new string(chars))
+        .ToArray();
+    return Level.Parse(rows);
+}
+
+float HorizontalSpeed(PlayerState p) => new Vector2(p.Velocity.X, p.Velocity.Z).Length();
 
 // ---------- Level parsing ----------
 
@@ -86,7 +111,7 @@ Add("parse: rejects ragged rows", () =>
 
 Add("walk: forward input reaches walk speed on the ground", () =>
 {
-    var w = new World(Room());
+    var w = new World(Hall());
     Simulate(w, Forward(), 0.5f);
     Check(Near(w.Player.Velocity.Z, Config.WalkSpeed, 1e-3f),
         $"velocity.Z was {w.Player.Velocity.Z}, expected {Config.WalkSpeed}");
@@ -95,8 +120,8 @@ Add("walk: forward input reaches walk speed on the ground", () =>
 
 Add("run: running is faster than walking", () =>
 {
-    var walk = new World(Room());
-    var run = new World(Room());
+    var walk = new World(Hall());
+    var run = new World(Hall());
     Simulate(walk, Forward(run: false), 0.5f);
     Simulate(run, Forward(run: true), 0.5f);
     Check(run.Player.Velocity.Z > walk.Player.Velocity.Z, "run was not faster than walk");
@@ -105,7 +130,7 @@ Add("run: running is faster than walking", () =>
 
 Add("yaw: forward follows the facing direction", () =>
 {
-    var w = new World(Room());
+    var w = new World(Hall());
     // Yaw of 90 degrees faces +X in this frame.
     Simulate(w, Forward(yaw: MathF.PI / 2f), 0.5f);
     Check(w.Player.Velocity.X > 5f, $"velocity.X was {w.Player.Velocity.X}");
@@ -114,7 +139,7 @@ Add("yaw: forward follows the facing direction", () =>
 
 Add("friction: player stops when input is released on the ground", () =>
 {
-    var w = new World(Room());
+    var w = new World(Hall());
     Simulate(w, Forward(), 0.5f);
     Simulate(w, Idle(), 1f);
     Check(Near(w.Player.Velocity.Z, 0f, 1e-3f), $"still moving at {w.Player.Velocity.Z}");
@@ -122,8 +147,8 @@ Add("friction: player stops when input is released on the ground", () =>
 
 Add("diagonal input is not faster than straight input", () =>
 {
-    var straight = new World(Room());
-    var diagonal = new World(Room());
+    var straight = new World(Hall());
+    var diagonal = new World(Hall());
     Simulate(straight, Forward(), 1f);
     Simulate(diagonal, new PlayerInput(1f, 1f, false, false, 0f), 1f);
     float s = straight.Player.Velocity.Length();
@@ -218,6 +243,111 @@ Add("walls: a corner does not let the player clip through", () =>
         w.Tick(input);
         Check(Legal(w.Level, w.Player.Position), $"tick {i} ended inside a wall at {w.Player.Position}");
     }
+});
+
+// ---------- Regressions from the Step 1 review ----------
+
+Add("input: non-finite and huge values never corrupt the state", () =>
+{
+    float[] bad = { float.NaN, float.PositiveInfinity, float.NegativeInfinity, float.MaxValue, -1e20f };
+    foreach (var v in bad)
+    {
+        var w = new World(Hall());
+        w.Tick(new PlayerInput(v, v, true, false, 0.5f));
+        w.Tick(new PlayerInput(1f, 0f, false, false, v));
+        var p = w.Player;
+        Check(float.IsFinite(p.Position.X) && float.IsFinite(p.Position.Z) &&
+              float.IsFinite(p.Velocity.X) && float.IsFinite(p.Velocity.Z) &&
+              float.IsFinite(p.Yaw), $"state corrupted by {v}: {p}");
+        Check(HorizontalSpeed(p) <= Config.RunSpeed + 1e-3f, $"too fast after {v}");
+    }
+});
+
+Add("input: oversized movement is clamped to normal speed", () =>
+{
+    var w = new World(Hall());
+    Simulate(w, new PlayerInput(1e20f, 0f, false, false, 0f), 0.5f);
+    Check(Near(w.Player.Velocity.Z, Config.WalkSpeed), $"speed was {w.Player.Velocity.Z}");
+});
+
+Add("walls: velocity into a wall is removed, so backing off is immediate", () =>
+{
+    var w = new World(Room());
+    Simulate(w, Forward(run: true), 2f);
+    Check(Near(w.Player.Velocity.Z, 0f), $"still carrying {w.Player.Velocity.Z} into the wall");
+    float z = w.Player.Position.Z;
+    w.Tick(new PlayerInput(-1f, 0f, false, false, 0f));
+    Check(w.Player.Position.Z < z, "did not leave the wall on the first tick");
+});
+
+Add("walls: sliding speed is steady and the same in both directions", () =>
+{
+    float Slide(float right)
+    {
+        var w = new World(Hall());
+        var input = new PlayerInput(1f, right, false, false, 0f);
+        Simulate(w, new PlayerInput(1f, 0f, true, false, 0f), 6f); // reach the +Z wall
+        Simulate(w, input, 0.5f);
+        float expected = Config.WalkSpeed * MathF.Sqrt(0.5f) * Config.Dt;
+        float start = w.Player.Position.X;
+        for (int i = 0; i < 60; i++)
+        {
+            float before = w.Player.Position.X;
+            w.Tick(input);
+            float step = MathF.Abs(w.Player.Position.X - before);
+            Check(Near(step, expected, 2e-3f), $"uneven slide step {step}, expected {expected}");
+        }
+        return MathF.Abs(w.Player.Position.X - start);
+    }
+    Check(Near(Slide(1f), Slide(-1f), 1e-2f), "slide distance differs by direction");
+});
+
+Add("accel: the same in every facing direction", () =>
+{
+    float SpeedAfterFourTicks(float yaw)
+    {
+        var w = new World(Hall());
+        for (int i = 0; i < 4; i++) w.Tick(Forward(run: true, yaw: yaw));
+        float heading = MathF.Atan2(w.Player.Velocity.X, w.Player.Velocity.Z);
+        Check(Near(heading, yaw, 1e-3f), $"heading {heading} for yaw {yaw}");
+        return HorizontalSpeed(w.Player);
+    }
+    float straight = SpeedAfterFourTicks(0f);
+    Check(Near(SpeedAfterFourTicks(MathF.PI / 6f), straight), "faster at 30 degrees");
+    Check(Near(SpeedAfterFourTicks(MathF.PI / 4f), straight), "faster at 45 degrees");
+});
+
+Add("strafe: right is +X at yaw 0 and -Z at yaw 90", () =>
+{
+    var a = new World(Hall());
+    var b = new World(Hall());
+    Simulate(a, new PlayerInput(0f, 1f, false, false, 0f), 0.5f);
+    Simulate(b, new PlayerInput(0f, 1f, false, false, MathF.PI / 2f), 0.5f);
+    Check(a.Player.Velocity.X > 5f, $"yaw 0: {a.Player.Velocity}");
+    Check(b.Player.Velocity.Z < -5f, $"yaw 90: {b.Player.Velocity}");
+});
+
+Add("tuning: jump height, air time and air control match expectations", () =>
+{
+    var w = new World(Hall());
+    w.Tick(new PlayerInput(0f, 0f, false, true, 0f));
+    float apex = w.Player.Position.Y;
+    int ticks = 1;
+    while (!w.Player.Grounded && ticks < 300)
+    {
+        w.Tick(Idle());
+        apex = MathF.Max(apex, w.Player.Position.Y);
+        ticks++;
+    }
+    // Update these numbers on purpose when you retune Config.
+    Check(Near(apex, 1.21f, 0.03f), $"apex {apex}");
+    Check(ticks >= 37 && ticks <= 40, $"air time {ticks} ticks");
+
+    var air = new World(Hall());
+    air.Tick(new PlayerInput(0f, 0f, false, true, 0f));
+    for (int i = 0; i < 10; i++) air.Tick(Forward());
+    Check(Near(HorizontalSpeed(air.Player), Config.AirAccel * 10 * Config.Dt, 1e-2f),
+        $"air control speed {HorizontalSpeed(air.Player)}");
 });
 
 // ---------- Determinism ----------

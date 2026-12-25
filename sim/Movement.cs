@@ -10,40 +10,44 @@ public static class Movement
 {
     public static PlayerState Step(PlayerState s, PlayerInput input, Level level, float dt)
     {
-        // Build the wish direction from the player's yaw.
+        // Input may come from an untrusted network client, so clean it here.
+        // Server and client share this code, so both clean it the same way.
+        float forward = Axis(input.MoveForward);
+        float right = Axis(input.MoveRight);
+        float yaw = float.IsFinite(input.Yaw) ? input.Yaw % MathF.Tau : s.Yaw;
+
         // Forward = (sin yaw, cos yaw); right = (cos yaw, -sin yaw).
-        float sin = MathF.Sin(input.Yaw);
-        float cos = MathF.Cos(input.Yaw);
-        float wx = sin * input.MoveForward + cos * input.MoveRight;
-        float wz = cos * input.MoveForward - sin * input.MoveRight;
+        float sin = MathF.Sin(yaw);
+        float cos = MathF.Cos(yaw);
+        float wx = sin * forward + cos * right;
+        float wz = cos * forward - sin * right;
 
         float wishLen = MathF.Sqrt(wx * wx + wz * wz);
         if (wishLen > 1f)
         {
             wx /= wishLen;
             wz /= wishLen;
-            wishLen = 1f;
         }
 
         bool hasInput = wishLen > 1e-4f;
         float targetSpeed = input.Run ? Config.RunSpeed : Config.WalkSpeed;
         var vel = s.Velocity;
 
-        // Horizontal velocity.
+        // Horizontal velocity. The whole vector moves toward the target, so
+        // acceleration and friction are the same in every direction.
+        var horizontal = new Vector2(vel.X, vel.Z);
         if (hasInput)
         {
             float accel = s.Grounded ? Config.GroundAccel : Config.AirAccel;
-            float maxDelta = accel * dt;
-            vel.X = Approach(vel.X, wx * targetSpeed * wishLen, maxDelta);
-            vel.Z = Approach(vel.Z, wz * targetSpeed * wishLen, maxDelta);
+            horizontal = Approach(horizontal, new Vector2(wx, wz) * targetSpeed, accel * dt);
         }
         else if (s.Grounded)
         {
-            float maxDelta = Config.GroundFriction * dt;
-            vel.X = Approach(vel.X, 0f, maxDelta);
-            vel.Z = Approach(vel.Z, 0f, maxDelta);
+            horizontal = Approach(horizontal, Vector2.Zero, Config.GroundFriction * dt);
         }
         // Airborne with no input: keep horizontal momentum.
+        vel.X = horizontal.X;
+        vel.Z = horizontal.Y;
 
         // Vertical velocity.
         if (input.Jump && s.Grounded)
@@ -58,7 +62,7 @@ public static class Movement
 
         // Integrate, then resolve walls horizontally and the floor vertically.
         var pos = s.Position + vel * dt;
-        pos = level.PushOutOfWalls(pos, Config.PlayerRadius);
+        pos = level.PushOutOfWalls(pos, Config.PlayerRadius, ref vel);
 
         bool grounded = false;
         if (pos.Y <= 0f)
@@ -69,13 +73,16 @@ public static class Movement
             grounded = true;
         }
 
-        return new PlayerState(pos, vel, input.Yaw, grounded);
+        return new PlayerState(pos, vel, yaw, grounded);
     }
 
-    private static float Approach(float current, float target, float maxDelta)
+    private static float Axis(float value) =>
+        float.IsFinite(value) ? Math.Clamp(value, -1f, 1f) : 0f;
+
+    private static Vector2 Approach(Vector2 current, Vector2 target, float maxDelta)
     {
-        if (current < target)
-            return MathF.Min(current + maxDelta, target);
-        return MathF.Max(current - maxDelta, target);
+        var delta = target - current;
+        float length = delta.Length();
+        return length <= maxDelta ? target : current + delta / length * maxDelta;
     }
 }
